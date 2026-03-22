@@ -1,0 +1,40 @@
+# ── Misinformation Tracker Configuration ──────────────────────────────────────
+
+data:
+  use_synthetic: true          # false → load from data/raw/*.csv
+  synthetic_posts: 1500
+  synthetic_users: 200
+  synthetic_claims: 80
+  raw_dir: data/raw
+  processed_dir: data/processed
+  graph_dir: data/graphs
+
+graph:
+  min_edge_weight: 0.65        # semantic similarity threshold for claim edges
+  temporal_window_hours: 24    # edges within this window get time-decay weight
+
+features:
+  text_model: all-MiniLM-L6-v2 # sentence-transformers model
+  embedding_dim: 384
+  use_sentiment: true
+  use_centrality: true
+
+model:
+  hidden_channels: 128
+  num_layers: 3
+  dropout: 0.3
+  heads: 4                     # GAT attention heads
+
+training:
+  epochs: 80
+  lr: 0.001
+  weight_decay: 5.0e-4
+  patience: 15                 # early stopping
+  test_split: 0.2
+  val_split: 0.1
+  seed: 42
+
+evaluation:
+  save_plots: true
+  plots_dir: outputs/plots
+  models_dir: outputs/models

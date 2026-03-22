@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+*.pt
+*.zip
+data/processed/
+data/graphs/
+outputs/
+.DS_Store
