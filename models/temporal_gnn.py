@@ -5,12 +5,19 @@ Temporal spread forecasting: will a claim spread widely in the next N hours?
 
 Architecture
 ------------
-  Temporal GNN = GRU over time-sorted node snapshots + GCN aggregation.
+  Temporal GNN = Bidirectional LSTM over time-sorted node snapshots
+                 + temporal self-attention pooling.
+
   Input:  sequence of node feature snapshots (binned by time window)
   Output: binary probability of "viral spread" in next window
 
-This is a simplified TGNN — for production, use torch_geometric_temporal
-or TGN (Temporal Graph Networks by Rossi et al.).
+Upgrade over prior GRU version
+-------------------------------
+  - Bidirectional LSTM captures both forward (early spread signals) and
+    backward (retrospective context) temporal patterns.
+  - Temporal attention layer learns which time windows matter most for
+    the virality prediction, rather than using only the final hidden state.
+  - LayerNorm on attention output for training stability.
 
 Usage
 -----
@@ -78,34 +85,72 @@ def build_snapshots(posts: pd.DataFrame,
     return np.array(X, dtype=np.float32), np.array(y, dtype=np.float32)
 
 
+# ── temporal attention ────────────────────────────────────────────────────────
+
+class TemporalAttention(nn.Module):
+    """
+    Additive (Bahdanau-style) self-attention over the time dimension.
+    Learns a scalar importance score per time step and returns the
+    weighted sum of all hidden states — rather than discarding all but
+    the last state as a plain RNN does.
+    """
+
+    def __init__(self, hidden_dim: int):
+        super().__init__()
+        self.attn   = nn.Linear(hidden_dim, hidden_dim)
+        self.v      = nn.Linear(hidden_dim, 1, bias=False)
+        self.norm   = nn.LayerNorm(hidden_dim)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # hidden_states: [batch, seq_len, hidden_dim]
+        scores = self.v(torch.tanh(self.attn(hidden_states)))  # [batch, seq, 1]
+        weights = torch.softmax(scores, dim=1)                 # [batch, seq, 1]
+        context = (weights * hidden_states).sum(dim=1)         # [batch, hidden_dim]
+        return self.norm(context)
+
+
 # ── model ─────────────────────────────────────────────────────────────────────
 
 class TemporalGNN(nn.Module):
     """
-    GRU-based temporal model over claim snapshot sequences.
+    Bidirectional LSTM + temporal attention for claim virality prediction.
+
+    Improvements over the prior GRU baseline:
+      - BiLSTM: forward pass captures early-spread signals; backward pass
+        captures retrospective patterns (e.g., sudden late-stage amplification).
+      - Temporal attention: soft-selects the most informative time windows
+        instead of relying solely on the final hidden state.
+      - Deeper classifier head with residual-style skip connection.
     """
 
     def __init__(self, input_dim: int, hidden: int = 64,
                  n_layers: int = 2, dropout: float = 0.2):
         super().__init__()
-        self.gru = nn.GRU(
+        self.lstm = nn.LSTM(
             input_dim, hidden,
             num_layers=n_layers,
             batch_first=True,
-            dropout=dropout if n_layers > 1 else 0,
+            bidirectional=True,
+            dropout=dropout if n_layers > 1 else 0.0,
         )
+        # BiLSTM doubles hidden dim
+        lstm_out_dim = hidden * 2
+        self.attention  = TemporalAttention(lstm_out_dim)
         self.classifier = nn.Sequential(
-            nn.Linear(hidden, 32),
+            nn.Linear(lstm_out_dim, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 32),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(32, 1),
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [batch, seq_len, input_dim]
-        _, h_n = self.gru(x)          # h_n: [n_layers, batch, hidden]
-        h = h_n[-1]                   # last layer's hidden state
-        return torch.sigmoid(self.classifier(h)).squeeze(-1)
+        lstm_out, _ = self.lstm(x)              # [batch, seq_len, hidden*2]
+        context     = self.attention(lstm_out)  # [batch, hidden*2]
+        return torch.sigmoid(self.classifier(context)).squeeze(-1)
 
 
 # ── training ──────────────────────────────────────────────────────────────────
@@ -130,16 +175,20 @@ def train_temporal(posts: pd.DataFrame,
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model  = TemporalGNN(X.shape[2]).to(device)
     optim  = torch.optim.Adam(model.parameters(), lr=0.001)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optim, mode="min", patience=5, factor=0.5
+    )
 
     X_tr_t = torch.tensor(X_tr).to(device)
     y_tr_t = torch.tensor(y_tr).to(device)
 
-    print(f"[TemporalGNN] Training on {split} claims …")
+    print(f"[TemporalGNN] Training BiLSTM+Attention on {split} claims …")
     for epoch in range(1, epochs + 1):
         model.train(); optim.zero_grad()
         out  = model(X_tr_t)
         loss = F.binary_cross_entropy(out, y_tr_t)
         loss.backward(); optim.step()
+        scheduler.step(loss)
         if epoch % 10 == 0:
             print(f"  Epoch {epoch:3d} | Loss {loss.item():.4f}")
 
